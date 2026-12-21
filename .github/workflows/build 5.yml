@@ -1,0 +1,209 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  # Версия Apktool, которую скачает workflow. Можно поменять на другую с
+  # https://github.com/iBotPeaches/Apktool/releases
+  APKTOOL_VERSION: '2.9.3'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # GitHub не умеет распаковывать zip, поэтому распаковываем сами
+      - name: Unzip project
+        run: |
+          set -e
+          ZIP=$(find . -maxdepth 1 -iname '*.zip' | head -n 1)
+          if [ -n "$ZIP" ]; then
+            echo "Распаковка: $ZIP"
+            mkdir -p _project
+            unzip -q -o "$ZIP" -d _project
+            SETTINGS=$(find _project -name 'settings.gradle*' -not -path '*/build/*' | head -n 1)
+          else
+            echo "Zip не найден, ищу проект прямо в репозитории"
+            SETTINGS=$(find . -maxdepth 3 -name 'settings.gradle*' -not -path './_project/*' | head -n 1)
+          fi
+          if [ -z "$SETTINGS" ]; then
+            echo "::error::Не найден settings.gradle. Залей Zyogos.zip в корень репозитория."
+            exit 1
+          fi
+          PROJECT_DIR=$(dirname "$SETTINGS")
+          echo "Проект: $PROJECT_DIR"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
+      # JDK 17 нужен самому сборщику (Gradle и d8). На телефоне JDK не нужен:
+      # Apktool будет работать на среде выполнения Android.
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # Скачиваем Apktool и превращаем его в формат dex, который понимает Android.
+      # Если этот шаг упадёт, приложение всё равно соберётся, просто без Apktool.
+      - name: Download Apktool and convert to dex
+        id: apktool
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          WORK=$(mktemp -d)
+          URL="https://github.com/iBotPeaches/Apktool/releases/download/v${APKTOOL_VERSION}/apktool_${APKTOOL_VERSION}.jar"
+          echo "Скачиваю $URL"
+          curl -fL --retry 3 -o "$WORK/apktool.jar" "$URL"
+          unzip -l "$WORK/apktool.jar" | grep -q 'brut/apktool/Main.class'
+
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          PL=$(ls -d "$ANDROID_HOME"/platforms/android-* | grep -E 'android-[0-9]+$' | sort -V | tail -n 1)
+          echo "build-tools: $BT"
+          echo "platform: $PL"
+
+          cat > "$WORK/prep.py" <<'PY'
+          import glob, os, re, sys, zipfile
+
+          SIG = re.compile(r'^META-INF/[^/]+\.(SF|RSA|DSA|EC)$')
+
+          def skip_for_dex(name):
+              return name.startswith('java/') or name.startswith('META-INF/versions/') or bool(SIG.match(name))
+
+          mode = sys.argv[1]
+          if mode == 'strip':
+              src, dst = sys.argv[2], sys.argv[3]
+              with zipfile.ZipFile(src) as zi, zipfile.ZipFile(dst, 'w', zipfile.ZIP_DEFLATED) as zo:
+                  for i in zi.infolist():
+                      if i.is_dir() or skip_for_dex(i.filename):
+                          continue
+                      zo.writestr(i.filename, zi.read(i.filename))
+          elif mode == 'pack':
+              orig, dexdir, out = sys.argv[2], sys.argv[3], sys.argv[4]
+              dex = sorted(glob.glob(os.path.join(dexdir, '*.dex')))
+              if not dex:
+                  sys.exit('нет dex-файлов после d8')
+              with zipfile.ZipFile(orig) as zi, zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as zo:
+                  for d in dex:
+                      zo.write(d, os.path.basename(d))
+                  for i in zi.infolist():
+                      n = i.filename
+                      if i.is_dir() or n.endswith('.class') or skip_for_dex(n):
+                          continue
+                      zo.writestr(n, zi.read(n))
+          PY
+
+          python3 "$WORK/prep.py" strip "$WORK/apktool.jar" "$WORK/clean.jar"
+          mkdir -p "$WORK/dex"
+          "$BT/d8" --release --min-api 26 --lib "$PL/android.jar" --output "$WORK/dex" "$WORK/clean.jar" 2>&1 | tee "$WORK/d8.log" | tail -n 40
+          python3 "$WORK/prep.py" pack "$WORK/apktool.jar" "$WORK/dex" "$WORK/apktool-android.jar"
+
+          mkdir -p "$PROJECT_DIR/app/src/main/assets"
+          cp "$WORK/apktool-android.jar" "$PROJECT_DIR/app/src/main/assets/apktool.jar"
+          ls -l "$PROJECT_DIR/app/src/main/assets/"
+          echo "Apktool ${APKTOOL_VERSION} встроен"
+
+      - name: Warn if Apktool was not embedded
+        if: steps.apktool.outcome == 'failure'
+        run: echo "::warning::Apktool не удалось скачать или сконвертировать. Приложение соберётся без Editor APK. Смотри лог шага 'Download Apktool and convert to dex'."
+
+      # aapt и aapt2 под Android (arm64): скачиваем готовые сборки lzhiyong/android-sdk-tools.
+      # Имена файлов в релизах не проверялись заранее, поэтому ищем по шаблону; при неудаче шаг не роняет сборку.
+      - name: Download aapt and aapt2 (Android arm64)
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -x
+          D="$RUNNER_TEMP/aapt-dl"; mkdir -p "$D" && cd "$D"
+          gh release download --repo lzhiyong/android-sdk-tools --pattern '*aarch64*' || gh release download --repo lzhiyong/android-sdk-tools --pattern '*arm64*'
+          for z in *.zip; do unzip -oq "$z" -d x; done
+          for t in tar.xz tar.gz tgz; do for a in *.$t; do [ -f "$a" ] && mkdir -p x && tar -xf "$a" -C x; done; done
+          J="$PROJECT_DIR/app/src/main/jniLibs/arm64-v8a"; mkdir -p "$J"
+          A2=$(find x -type f -name aapt2 | head -n 1); A1=$(find x -type f -name aapt | head -n 1)
+          [ -n "$A2" ] && cp "$A2" "$J/libaapt2.so" && file "$J/libaapt2.so"
+          [ -n "$A1" ] && cp "$A1" "$J/libaapt.so" && file "$J/libaapt.so"
+          ls -l "$J"
+
+      # Свои файлы имеют приоритет: libaapt2.so / libaapt.so в корне репозитория рядом с Zyogos.zip.
+      # Положи файл с именем libaapt2.so в корень репозитория рядом с Zyogos.zip.
+      - name: Add aapt2 if provided
+        run: |
+          F=$(find . -maxdepth 2 -iname 'libaapt2.so' -not -path './_project/*' | head -n 1)
+          if [ -n "$F" ]; then
+            mkdir -p "$PROJECT_DIR/app/src/main/jniLibs/arm64-v8a"
+            cp "$F" "$PROJECT_DIR/app/src/main/jniLibs/arm64-v8a/libaapt2.so"
+            echo "aapt2 добавлен: $F"
+          else
+            echo "libaapt2.so не найден: Editor APK будет работать только в режиме «Только код»"
+          fi
+          F1=$(find . -maxdepth 2 -iname 'libaapt.so' -not -path './_project/*' | head -n 1)
+          if [ -n "$F1" ]; then
+            mkdir -p "$PROJECT_DIR/app/src/main/jniLibs/arm64-v8a"
+            cp "$F1" "$PROJECT_DIR/app/src/main/jniLibs/arm64-v8a/libaapt.so"
+            echo "aapt добавлен: $F1"
+          fi
+
+      # Gradle wrapper в проекте не нужен: Gradle ставится самим экшеном
+      - name: Install NDK and CMake (for libterminal.so)
+        continue-on-error: true
+        run: |
+          SDKM="$(command -v sdkmanager || true)"
+          if [ -z "$SDKM" ]; then SDKM="${ANDROID_SDK_ROOT:-$ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"; fi
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" --install "ndk;25.1.8937393" "cmake;3.22.1"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.2'
+
+      - name: Build debug APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          set +e
+          gradle assembleDebug --console=plain > "$RUNNER_TEMP/build.log" 2>&1
+          RC=$?
+          if [ $RC -ne 0 ]; then
+            echo "=================== ОШИБКА СБОРКИ (кратко) ==================="
+            grep -n -E "error:|error: " "$RUNNER_TEMP/build.log" | head -n 40
+            grep -n -B2 -A14 "What went wrong" "$RUNNER_TEMP/build.log" | head -n 60
+            echo "=================== конец краткого вывода ==================="
+          else
+            tail -n 15 "$RUNNER_TEMP/build.log"
+          fi
+          exit $RC
+
+      - name: Upload build log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: ${{ runner.temp }}/build.log
+          if-no-files-found: ignore
+
+      - name: Collect APK
+        run: |
+          mkdir -p dist
+          APK=$(find "$PROJECT_DIR/app/build/outputs/apk/debug" -name '*.apk' | head -n 1)
+          echo "APK: $APK"
+          cp "$APK" dist/Go_Run_Code.apk
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Go_Run_Code-apk
+          path: dist/Go_Run_Code.apk
+          if-no-files-found: error
+
+      # Тег вида v1.1 прикрепляет APK к GitHub Release
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/Go_Run_Code.apk
